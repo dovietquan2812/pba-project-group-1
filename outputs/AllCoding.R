@@ -229,7 +229,7 @@ print(round(results_robust, 4))
 
 
 # ------------------------------------------------------------------------------
-# 8. Add on 
+# 8
 # ------------------------------------------------------------------------------
 items_order <- items |>
   left_join(select(products, product_id, product_category_name), by = "product_id") |>
