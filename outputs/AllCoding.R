@@ -1,31 +1,25 @@
 # ==============================================================================
 # Project: Do Delivery Delays or Higher Shipping Costs Matter More?
-#          Evidence from Brazilian E-Commerce (Olist Dataset)
+#          Evidence from Brazilian E-Commerce (Olist)
 # ==============================================================================
-
-# Install packages if needed:
-# install.packages(c("tidyverse", "lubridate", "broom", "marginaleffects", "DescTools", "car"))
 
 library(tidyverse)
 library(lubridate)
-library(broom)
-library(marginaleffects)
-library(DescTools)
-library(car)
 
 # ------------------------------------------------------------------------------
-# 1. Load Raw Datasets (Section 3.1)
+# 1. Load Data
 # ------------------------------------------------------------------------------
-orders  <- read_csv("data/olist_orders_dataset.csv")
-items   <- read_csv("data/olist_order_items_dataset.csv")
-reviews <- read_csv("data/olist_order_reviews_dataset.csv")
+# Make sure these 3 CSV files are in your working directory
+orders  <- read_csv("data/raw/olist_orders_dataset.csv")
+items   <- read_csv("data/raw/olist_order_items_dataset.csv")
+reviews <- read_csv("data/raw/olist_order_reviews_dataset.csv")
 
 # ------------------------------------------------------------------------------
-# 2. Order-Level Aggregation & Deduplication (Section 3.2)
+# 2. Clean & Aggregate Data to Order Level
 # ------------------------------------------------------------------------------
-# Aggregate item-wise product prices and freight costs to the order level
-items_agg <- items %>%
-  group_by(order_id) %>%
+# Aggregate item price, freight cost, and item count for each order
+items_order <- items |> 
+  group_by(order_id) |> 
   summarise(
     product_value = sum(price, na.rm = TRUE),
     freight_value = sum(freight_value, na.rm = TRUE),
@@ -33,213 +27,153 @@ items_agg <- items %>%
     .groups = "drop"
   )
 
-# Inspect multiple reviews per order and retain one review per order_id
-cat("Initial number of review rows:", nrow(reviews), "\n")
-cat("Unique order_ids in reviews:", n_distinct(reviews$order_id), "\n")
-
-reviews_clean <- reviews %>%
-  arrange(order_id, desc(review_creation_date), desc(review_answer_timestamp)) %>%
-  distinct(order_id, .keep_all = TRUE) %>%
+# Keep only 1 review per order (the most recent review)
+reviews_order <- reviews |> 
+  arrange(order_id, desc(review_creation_date)) |> 
+  distinct(order_id, .keep_all = TRUE) |> 
   select(order_id, review_score)
 
-# ------------------------------------------------------------------------------
-# 3. Merge Datasets & Construct Variables (Section 3.3)
-# ------------------------------------------------------------------------------
-df_clean <- orders %>%
-  filter(order_status == "delivered") %>%
+# Merge tables and create variables from Proposal Section 3.3
+df_clean <- orders |> 
+  filter(order_status == "delivered") |> 
   filter(
     !is.na(order_purchase_timestamp),
     !is.na(order_delivered_customer_date),
     !is.na(order_estimated_delivery_date)
-  ) %>%
-  inner_join(items_agg, by = "order_id") %>%
-  inner_join(reviews_clean, by = "order_id") %>%
-  filter(product_value > 0) %>%
+  ) |> 
+  inner_join(items_order, by = "order_id") |> 
+  inner_join(reviews_order, by = "order_id") |> 
+  filter(product_value > 0) |> 
   mutate(
-    # Outcome variable: 1 if 1-2 stars (negative review), 0 otherwise
-    low_rating = if_else(review_score <= 2, 1L, 0L),
+    # Outcome variable: 1 = negative review (1-2 stars), 0 = positive (3-5 stars)
+    low_rating = ifelse(review_score <= 2, 1, 0),
     
-    # Convert timestamps to calendar dates
+    # Delivery dates and delay variables
     actual_date    = as.Date(order_delivered_customer_date),
     estimated_date = as.Date(order_estimated_delivery_date),
     purchase_date  = as.Date(order_purchase_timestamp),
     
-    # Delivery performance variables
-    raw_delay_days = as.numeric(actual_date - estimated_date),
-    late_delivery  = if_else(actual_date > estimated_date, 1L, 0L),
-    delay_days     = if_else(raw_delay_days > 0, raw_delay_days, 0),
-    delivery_time  = as.numeric(actual_date - purchase_date),
+    late_delivery = ifelse(actual_date > estimated_date, 1, 0),
+    delay_days    = ifelse(actual_date > estimated_date,
+                           as.numeric(actual_date - estimated_date), 0),
+    delivery_time = as.numeric(actual_date - purchase_date),
     
     # Shipping cost ratio
-    freight_ratio  = freight_value / product_value,
+    freight_ratio       = freight_value / product_value,
+    freight_ratio_10pct = freight_ratio * 10, # 1 unit = +10 percentage points
     
     # Purchase month
     purchase_month = format(order_purchase_timestamp, "%Y-%m")
-  ) %>%
-  # Exclude records with invalid negative delivery durations (if any)
-  filter(delivery_time >= 0) %>%
+  ) |> 
+  filter(delivery_time >= 0) |> 
   mutate(
-    freight_ratio_group = ntile(freight_ratio, 4) %>%
+    # Split freight_ratio into 4 equal-sized groups (quartiles) for comparison
+    freight_group = ntile(freight_ratio, 4) |> 
       factor(labels = c("Q1 (Lowest)", "Q2", "Q3", "Q4 (Highest)"))
   )
 
-cat("Final analytic sample size (orders):", nrow(df_clean), "\n")
+cat("Total orders in final sample:", nrow(df_clean), "\n")
 
 # ------------------------------------------------------------------------------
-# 4. Descriptive Statistics (Section 4)
+# 3. Descriptive Statistics (Compare Negative Review Rates)
 # ------------------------------------------------------------------------------
-# Overall sample summary
-overall_summary <- df_clean %>%
+# Overall averages
+df_clean |> 
   summarise(
     total_orders         = n(),
     negative_review_rate = mean(low_rating),
     late_delivery_rate   = mean(late_delivery),
-    mean_delay_if_late   = mean(delay_days[late_delivery == 1]),
-    median_freight_ratio = median(freight_ratio),
-    mean_freight_ratio   = mean(freight_ratio),
-    p99_freight_ratio    = quantile(freight_ratio, 0.99),
-    mean_delivery_time   = mean(delivery_time),
-    mean_item_count      = mean(item_count)
+    median_freight_ratio = median(freight_ratio)
   )
-print(overall_summary)
 
-# Descriptive check for H1: Negative review rate by delivery status
-h1_desc <- df_clean %>%
-  group_by(late_delivery) %>%
+# H1: Negative review rate by Delivery Status (0 = On-time, 1 = Late)
+df_clean |> 
+  group_by(late_delivery) |> 
   summarise(
     orders               = n(),
-    share                = n() / nrow(df_clean),
     negative_review_rate = mean(low_rating),
-    avg_review_score     = mean(review_score),
-    .groups = "drop"
+    avg_score            = mean(review_score)
   )
-print(h1_desc)
 
-# Descriptive check for H2: Negative review rate by freight ratio quartiles
-h2_desc <- df_clean %>%
-  group_by(freight_ratio_group) %>%
+# H2: Negative review rate by Freight Ratio Quartiles
+df_clean |> 
+  group_by(freight_group) |> 
   summarise(
     orders               = n(),
-    min_ratio            = min(freight_ratio),
-    max_ratio            = max(freight_ratio),
-    negative_review_rate = mean(low_rating),
-    avg_review_score     = mean(review_score),
-    .groups = "drop"
+    avg_freight_ratio    = mean(freight_ratio),
+    negative_review_rate = mean(low_rating)
   )
-print(h2_desc)
 
-# Cross-tabulation for H3: Late delivery x Freight ratio quartiles
-h3_desc <- df_clean %>%
-  group_by(late_delivery, freight_ratio_group) %>%
+# H3: Combined table (Late Delivery x Freight Group)
+df_clean |> 
+  group_by(late_delivery, freight_group) |> 
   summarise(
     orders               = n(),
     negative_review_rate = mean(low_rating),
     .groups = "drop"
   )
-print(h3_desc)
 
 # ------------------------------------------------------------------------------
-# 5. Logistic Regression & Marginal Effects (Section 4 & 5)
+# 4. Logistic Regression Model
 # ------------------------------------------------------------------------------
-df_model <- df_clean %>%
-  mutate(
-    # Rescale freight_ratio so 1 unit = +0.10 (+10 percentage points)
-    freight_ratio_10pp    = freight_ratio * 10,
-    # Log-transformed freight_ratio for percentage change interpretation
-    log_freight_ratio     = log(freight_ratio),
-    # Control variables
-    log_product_value     = log(product_value),
-    purchase_month_factor = factor(purchase_month)
-  )
-
-# Model 1: Binary late_delivery and freight_ratio (in 10 percentage-point units)
-m1 <- glm(
-  low_rating ~ late_delivery + freight_ratio_10pp + delivery_time +
-    item_count + log_product_value + purchase_month_factor,
-  data = df_model,
-  family = binomial(link = "logit")
+# Fit logistic regression controlling for delivery time, item count, price, and month
+model <- glm(
+  low_rating ~ late_delivery + freight_ratio_10pct + delivery_time +
+    item_count + product_value + factor(purchase_month),
+  data = df_clean,
+  family = binomial
 )
 
-# Model 2: Includes delay_days and log_freight_ratio
-m2 <- glm(
-  low_rating ~ late_delivery + delay_days + log_freight_ratio + delivery_time +
-    item_count + log_product_value + purchase_month_factor,
-  data = df_model,
-  family = binomial(link = "logit")
+# Show coefficients, p-values, and Odds Ratios for the main variables (first 6 rows)
+results_table <- data.frame(
+  Estimate   = coef(model)[1:6],
+  Odds_Ratio = exp(coef(model)[1:6]),
+  P_Value    = summary(model)$coefficients[1:6, 4]
 )
-
-# Extract Odds Ratios (excluding month fixed-effect dummies from display)
-m1_or <- tidy(m1, conf.int = TRUE, exponentiate = TRUE) %>%
-  filter(!str_starts(term, "purchase_month_factor"))
-print(m1_or)
-
-m2_or <- tidy(m2, conf.int = TRUE, exponentiate = TRUE) %>%
-  filter(!str_starts(term, "purchase_month_factor"))
-print(m2_or)
-
-# Model diagnostics: Multicollinearity (VIF) and McFadden's Pseudo-R2
-print(vif(m1))
-cat("McFadden Pseudo-R2 (Model 1):", PseudoR2(m1, which = "McFadden"), "\n")
-cat("McFadden Pseudo-R2 (Model 2):", PseudoR2(m2, which = "McFadden"), "\n")
-
-# --- Hypothesis Testing via Predicted Probabilities & Comparisons (Section 4) ---
-
-# H1: Predicted probability of a negative review (On-time vs. Late)
-h1_pred <- avg_predictions(m1, variables = "late_delivery")
-print(h1_pred)
-
-# H1: Risk Difference and Risk Ratio ("how many times more likely")
-h1_diff  <- avg_comparisons(m1, variables = "late_delivery", comparison = "difference")
-h1_ratio <- avg_comparisons(m1, variables = "late_delivery", comparison = "ratio")
-print(h1_diff)
-print(h1_ratio)
-
-# H2 & H3: Change in predicted probability when freight_ratio moves from Q1 (25%) to Q3 (75%)
-q25 <- quantile(df_model$freight_ratio_10pp, 0.25)
-q75 <- quantile(df_model$freight_ratio_10pp, 0.75)
-
-h2_iqr_diff <- avg_comparisons(
-  m1,
-  variables = list(freight_ratio_10pp = c(q25, q75)),
-  comparison = "difference"
-)
-print(h2_iqr_diff)
-
-# H2 (Log-odds change for an x% increase in freight_ratio, e.g., x = 50%)
-x_pct <- 50
-beta_log_fr <- coef(m2)["log_freight_ratio"]
-log_odds_change <- beta_log_fr * log(1 + x_pct / 100)
-cat(sprintf(
-  "For a %d%% increase in freight_ratio, log-odds change by %.4f (OR = %.4f)\n",
-  x_pct, log_odds_change, exp(log_odds_change)
-))
-
-# Robustness Check: Winsorize freight_ratio at the 99th percentile
-p99 <- quantile(df_model$freight_ratio_10pp, 0.99)
-df_robust <- df_model %>%
-  mutate(freight_ratio_10pp_w = pmin(freight_ratio_10pp, p99))
-
-m1_robust <- glm(
-  low_rating ~ late_delivery + freight_ratio_10pp_w + delivery_time +
-    item_count + log_product_value + purchase_month_factor,
-  data = df_robust,
-  family = binomial(link = "logit")
-)
-
-tidy(m1_robust, conf.int = TRUE, exponentiate = TRUE) %>%
-  filter(!str_starts(term, "purchase_month_factor")) %>%
-  print()
+print(round(results_table, 4))
 
 # ------------------------------------------------------------------------------
-# 6. Export Clean Data & Model Tables for Tableau / Reporting
+# 5. Compare Predicted Probabilities (for H1, H2, and H3)
 # ------------------------------------------------------------------------------
-df_export <- df_clean %>%
+# Hold control variables at typical values (median / most common month)
+top_month <- names(sort(table(df_clean$purchase_month), decreasing = TRUE))[1]
+q25_fr    <- quantile(df_clean$freight_ratio_10pct, 0.25)
+q75_fr    <- quantile(df_clean$freight_ratio_10pct, 0.75)
+
+# Create 4 simple scenarios to compare the likelihood of a negative review
+scenarios <- data.frame(
+  Scenario = c(
+    "H1: On-Time (median freight)",
+    "H1: Late Delivery (median freight)",
+    "H2: On-Time + Low Freight (Q1)",
+    "H2: On-Time + High Freight (Q3)"
+  ),
+  late_delivery       = c(0, 1, 0, 0),
+  freight_ratio_10pct = c(
+    median(df_clean$freight_ratio_10pct),
+    median(df_clean$freight_ratio_10pct),
+    q25_fr,
+    q75_fr
+  ),
+  delivery_time  = median(df_clean$delivery_time),
+  item_count     = 1,
+  product_value  = median(df_clean$product_value),
+  purchase_month = top_month
+)
+
+# Predict probability of getting a negative review (1-2 stars)
+scenarios$Predicted_Prob <- predict(model, newdata = scenarios, type = "response")
+print(scenarios |>  select(Scenario, Predicted_Prob))
+
+# ------------------------------------------------------------------------------
+# 6. Export Clean Dataset for Tableau
+# ------------------------------------------------------------------------------
+df_export <- df_clean |> 
   select(
     order_id, review_score, low_rating, late_delivery, delay_days,
-    freight_value, product_value, freight_ratio, freight_ratio_group,
+    freight_value, product_value, freight_ratio, freight_group,
     delivery_time, item_count, purchase_month, purchase_date
   )
 
 write_csv(df_export, "olist_clean_orders.csv")
-write_csv(m1_or, "regression_model1_odds_ratios.csv")
-write_csv(m2_or, "regression_model2_odds_ratios.csv")
+cat("Saved olist_clean_orders.csv successfully! Ready for Tableau.\n")
