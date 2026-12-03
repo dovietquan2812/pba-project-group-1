@@ -45,3 +45,4 @@ results_robust <- data.frame(
   P_Value    = summary(model_robust)$coefficients[1:6, 4]
 )
 print(round(results_robust, 4))
+
