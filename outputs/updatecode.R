@@ -248,3 +248,92 @@ df_clean |>
   write_csv("olist_clean_orders_v2.csv")
 
 cat("\nSaved olist_clean_orders_v2.csv successfully!\n")
+
+# ==============================================================================
+# ADD-ON 
+# ==============================================================================
+
+# 1. Seller cluster diagnostics & multi-seller share
+multi_seller <- items |>
+  filter(order_id %in% df_clean$order_id) |>
+  group_by(order_id) |>
+  summarise(n_sellers = n_distinct(seller_id), .groups = "drop") |>
+  summarise(pct_multi_seller = round(mean(n_sellers > 1) * 100, 2))
+
+seller_counts <- df_clean |> count(primary_seller)
+cat("Unique sellers (clusters):", nrow(seller_counts), "\n")
+cat("Sellers with 1-2 orders:", sum(seller_counts$n <= 2),
+    "(", round(mean(seller_counts$n <= 2) * 100, 1), "%)\n")
+print(multi_seller)
+
+# 2. Verify 1-star share & P10 -> P90 freight ratio comparison
+cat("\nShare of 1-star reviews (only_1star):", round(mean(df_clean$only_1star) * 100, 2), "%\n")
+
+p10 <- quantile(df_clean$freight_ratio_10pct, 0.10)
+p90 <- quantile(df_clean$freight_ratio_10pct, 0.90)
+
+df_p10 <- df_clean |> mutate(freight_ratio_10pct = p10)
+df_p90 <- df_clean |> mutate(freight_ratio_10pct = p90)
+
+prob_p10 <- mean(predict(m1, newdata = df_p10, type = "response"))
+prob_p90 <- mean(predict(m1, newdata = df_p90, type = "response"))
+cat("H2 P10 -> P90 Avg Prob:", round(prob_p10, 4), "->", round(prob_p90, 4),
+    "| Diff:", round(prob_p90 - prob_p10, 4), "\n")
+
+# 3. State-clustered Standard Errors (additional robustness check)
+ct_state <- coeftest(m1, vcov = vcovCL(m1, cluster = df_clean$customer_state))
+cat("\n--- ROBUSTNESS 4: State-Clustered SEs (Beta, SE, z, p) ---\n")
+print(round(ct_state[1:6, ], 4))
+
+# 4. Model 2 with Early Delivery bracket (Reference = 0-7 days early / On-Time)
+df_clean <- df_clean |>
+  mutate(
+    signed_delay = as.numeric(actual_date - estimated_date),
+    delay_bracket_early = cut(
+      signed_delay,
+      breaks = c(-Inf, -8, 0, 3, 7, 14, Inf),
+      labels = c("Early (>7d)", "On-Time (0-7d early)",
+                 "1-3d Late", "4-7d Late", "8-14d Late", "15+d Late")
+    ) |> relevel(ref = "On-Time (0-7d early)")
+  )
+
+m2_early <- glm(
+  low_rating ~ delay_bracket_early + freight_ratio_10pct + promised_lead_time +
+    item_count + product_value_100 + factor(customer_state) +
+    factor(category) + factor(purchase_month),
+  data = df_clean, family = binomial
+)
+
+ct_m2e <- coeftest(m2_early, vcov = vcovCL(m2_early, cluster = df_clean$primary_seller))
+cat("\n--- MODEL 2 with Early (>7d) Bracket ---\n")
+print(round(ct_m2e[1:10, ], 4))
+cat("Model 2 (Early) Pseudo-R2:", round(1 - (m2_early$deviance / m2_early$null.deviance), 4),
+    "| AIC:", round(AIC(m2_early), 1), "\n")
+
+# 5. Stepwise Regression for freight_ratio_10pct (shows which confounder explains Fig 3)
+s1 <- glm(low_rating ~ freight_ratio_10pct, data = df_clean, family = binomial)
+s2 <- glm(low_rating ~ freight_ratio_10pct + promised_lead_time, data = df_clean, family = binomial)
+s3 <- glm(low_rating ~ freight_ratio_10pct + promised_lead_time + factor(customer_state), data = df_clean, family = binomial)
+s4 <- glm(low_rating ~ freight_ratio_10pct + promised_lead_time + factor(customer_state) + factor(category), data = df_clean, family = binomial)
+
+step_freight <- rbind(
+  "1. Raw (freight only)"        = coeftest(s1, vcov = vcovCL(s1, cluster = df_clean$primary_seller))["freight_ratio_10pct", ],
+  "2. + Promised Lead Time"      = coeftest(s2, vcov = vcovCL(s2, cluster = df_clean$primary_seller))["freight_ratio_10pct", ],
+  "3. + Customer State"          = coeftest(s3, vcov = vcovCL(s3, cluster = df_clean$primary_seller))["freight_ratio_10pct", ],
+  "4. + Product Category"        = coeftest(s4, vcov = vcovCL(s4, cluster = df_clean$primary_seller))["freight_ratio_10pct", ],
+  "5. Full Model 1 (+ Late/Etc)" = ct_m1["freight_ratio_10pct", ]
+)
+cat("\n--- STEPWISE CHECK FOR freight_ratio_10pct ---\n")
+print(round(step_freight, 4))
+
+# 6. Exact percentages on N = 95,560 to match Tableau Figure 2 & Figure 3 100%
+cat("\n--- Exact Descriptive % (N = 95,560) ---\n")
+df_clean |>
+  group_by(delay_bracket) |>
+  summarise(n = n(), neg_pct = round(mean(low_rating) * 100, 1)) |>
+  print()
+
+df_clean |>
+  group_by(freight_group) |>
+  summarise(n = n(), neg_pct = round(mean(low_rating) * 100, 1)) |>
+  print()
